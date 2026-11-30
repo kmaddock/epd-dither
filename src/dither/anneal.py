@@ -2651,8 +2651,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-temperature-ratio", type=float, default=None
     )
     parser.add_argument(
-        "--hvs-model", choices=("alpha-stable", "gaussian", "bilateral"), default=None,
-        help="HVS reconstruction model (default: alpha-stable)",
+        "--hvs-model", choices=("alpha-stable", "gaussian", "bilateral"), default="bilateral",
+        help="HVS reconstruction model (default: bilateral)",
     )
     parser.add_argument(
         "--alpha", type=float, default=None, help="alpha-stable index (default: 1.05)"
