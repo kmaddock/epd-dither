@@ -59,13 +59,13 @@ The blue-noise and ordered Bayer implementations use an interesting technique fo
 
 ## Results
 
-The same crop from the Sam photo, shown before and after each method. The Floyd–Steinberg example uses `--fit --kernel edge-floyd-steinberg` to limit colour bleeding across strong edges.
+The same crop from the Sam photo, shown before and after each method. 
 
 | Version | Result |
 | --- | --- |
 | Original | ![Original Sam crop](./docs/Sam.jpeg) |
 | Gamut remap only (no dithering) | ![Sam crop with colours mapped to the panel](./docs/Sam.nop.png) |
-| Edge-gated Floyd–Steinberg | ![Sam crop with edge-gated Floyd–Steinberg dithering](./docs/Sam.floyd-steinberg.png) |
+| Edge-aware Floyd–Steinberg | ![Sam crop with edge-gated Floyd–Steinberg dithering](./docs/Sam.floyd-steinberg.png) |
 | Bayer dither | ![Sam crop with Bayer coverage dithering](./docs/Sam.coverage-ordered.png) |
 | Dizzy dither | ![Sam crop with Dizzy coverage dithering](./docs/Sam.coverage-dizzy.png) |
 | Halftone | ![Sam crop with halftoning](./docs/Sam.halftone.png) |
