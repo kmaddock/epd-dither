@@ -604,22 +604,31 @@ def test_bilateral_annealer_runs_and_improves():
 
 
 @pytest.mark.parametrize("skip", [False, True])
-def test_prepare_target_respects_gamut_mapping(tmp_path, monkeypatch, skip):
-    from PIL import Image
+@pytest.mark.parametrize("adobe_rgb", [False, True])
+def test_prepare_target_respects_gamut_mapping(tmp_path, monkeypatch, skip, adobe_rgb):
+    from PIL import ExifTags, Image
 
-    source = np.array([[[255, 128, 0], [12, 34, 56]]], dtype=np.uint8)
+    source = np.array([[[128, 160, 96], [64, 128, 192]]], dtype=np.uint8)
     path = tmp_path / "source.png"
-    Image.fromarray(source).save(path)
-    monkeypatch.setattr(anneal, "fit_to_frame", lambda image: image)
+    exif = Image.Exif()
+    if adobe_rgb:
+        exif[ExifTags.IFD.Exif] = {
+            ExifTags.Base.ColorSpace: 65535,
+            ExifTags.IFD.Interop: {ExifTags.Interop.InteropIndex: "R03"},
+        }
+    Image.fromarray(source).save(path, **({"exif": exif} if adobe_rgb else {}))
+    expected_source = np.array([[[113, 161, 92], [0, 129, 196]]]) if adobe_rgb else source
     calls = []
 
+    expected = torch.from_numpy(expected_source.astype(np.float32) / 255.0).permute(2, 0, 1)
+
     def map_to_panel(tensor):
+        torch.testing.assert_close(tensor[0], expected)
         calls.append(True)
         return torch.full_like(tensor, 0.25)
 
     monkeypatch.setattr(anneal, "gamut_map_to_panel", map_to_panel)
     target, preview = anneal.prepare_target(path, torch.device("cpu"), skip_gamut_map=skip)
-    expected = torch.from_numpy(source.astype(np.float32) / 255.0).permute(2, 0, 1)
     if not skip:
         expected = torch.full_like(expected, 0.25)
     assert calls == ([] if skip else [True])

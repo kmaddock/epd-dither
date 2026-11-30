@@ -77,18 +77,16 @@ from .baselines import (
     _palette_mix_weights_torch,
     coverage_dither_indices_torch,
 )
-from .image import fit_to_frame
 from .gamut import gamut_map_to_panel
+from .image import fit_to_frame, load_srgb
 from .palette import (
     NUM_COLOURS,
     PALETTE_RGB_255,
     srgb_to_linear,
 )
 
-# Bump when the reconstruction maths changes: a state saved by an older energy
-# is not a valid resume for a newer one, and must be rejected rather than
-# silently continued with a different objective.
-STATE_VERSION = 1
+# Older checkpoints may have targeted pixels decoded without colour management.
+STATE_VERSION = 2
 GAMUT_MAP_VERSION = "gamut_map_to_panel:v1"
 PALETTE_VERSION = "spectra6-nominal:v1"
 
@@ -2202,11 +2200,8 @@ def prepare_target(
         float tensor on `device` and the preview is the matching source as
         an `(H, W, 3)` uint8 array for the left-hand side of the wipe.
     """
-    from PIL import Image, ImageOps
-
-    with Image.open(source_path) as handle:
-        image = fit_to_frame(ImageOps.exif_transpose(handle).convert("RGB"))
-        array = np.asarray(image, dtype=np.float32) / 255.0
+    image = fit_to_frame(load_srgb(source_path))
+    array = np.asarray(image, dtype=np.float32) / 255.0
     tensor = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0).to(device)
     target_srgb = tensor if skip_gamut_map else gamut_map_to_panel(tensor)
     target_srgb = target_srgb[0].clamp(0.0, 1.0)

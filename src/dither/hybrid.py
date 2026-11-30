@@ -57,7 +57,7 @@ from .palette import NUM_COLOURS, PALETTE_RGB_255
 
 # Bump when the reconstruction maths or the optimizer state changes: a state
 # saved by an older objective is not a valid resume.
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 DEFAULT_SWEEPS = 100
 

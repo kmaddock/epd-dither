@@ -66,7 +66,7 @@ from .palette import NUM_COLOURS, PALETTE_RGB_255
 
 # Bump when the reconstruction maths or the optimizer state changes: a state
 # saved by an older objective or parameterization is not a valid resume.
-STATE_VERSION = 1
+STATE_VERSION = 2
 PARAMETERIZATION_VERSION = "gradient:v1"
 
 DEFAULT_STEPS = 5000

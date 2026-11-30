@@ -190,7 +190,9 @@ def load_extension() -> ModuleType | None:
         module = load(
             name=_MODULE_NAME,
             sources=[str(_SOURCE)],
-            extra_cflags=["/O2"] if sys.platform == "win32" else ["-O3"],
+            extra_cflags=(
+                ["/O2", "/fp:precise"] if sys.platform == "win32" else ["-O3", "-ffp-contract=off"]
+            ),
             build_directory=str(build_directory) if build_directory else None,
             verbose=False,
         )

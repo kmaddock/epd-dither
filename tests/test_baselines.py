@@ -1,13 +1,18 @@
 """Tests for the classical baselines."""
 
+from argparse import Namespace
+from struct import pack_into, unpack_from
+
 import numpy as np
 import pytest
+from PIL import ExifTags, Image, ImageCms
 
 from dither.baselines import (
     PALETTE_LINEAR,
     PALETTE_NP,
     _edge_gated_floyd_steinberg_indices_numpy,
     _floyd_steinberg_indices_numpy,
+    _render_one,
     bayer_matrix,
     blue_noise_dither_rgb as blue_noise_dither,
     coverage_dither,
@@ -17,12 +22,13 @@ from dither.baselines import (
     edge_map,
     floyd_steinberg,
     floyd_steinberg_indices,
+    floyd_steinberg_reference_indices,
     halftone_dither,
     main,
     ordered_dither,
 )
 from dither.native import load_extension
-from dither.palette import srgb_to_linear
+from dither.palette import linear_to_srgb, srgb_to_linear
 
 
 def test_bayer_matrix_normalised():
@@ -53,6 +59,45 @@ def test_cli_rejects_removed_iterative_options(options, error, capsys):
         main(["input.png", *options])
     assert exc.value.code == 2
     assert error in capsys.readouterr().err
+
+
+def _adobe_rgb_profile(srgb_profile):
+    # Build a portable matrix profile using Adobe RGB (1998)'s D50 PCS values.
+    profile = bytearray(srgb_profile)
+    colorants = {
+        b"rXYZ": (0x9C18, 0x4FA5, 0x04FC),
+        b"gXYZ": (0x348D, 0xA02C, 0x0F95),
+        b"bXYZ": (0x2631, 0x102F, 0xBE9C),
+    }
+    for i in range(unpack_from(">I", profile, 128)[0]):
+        tag, offset, _ = unpack_from(">4sII", profile, 132 + 12 * i)
+        if tag in colorants:
+            pack_into(">3i", profile, offset + 8, *colorants[tag])
+        elif tag in {b"rTRC", b"gTRC", b"bTRC"}:
+            pack_into(">4sIHHI", profile, offset, b"para", 0, 0, 0, 563 * 256)
+    return bytes(profile)
+
+
+@pytest.mark.parametrize("profile_space", ["adobe", "srgb", "invalid"])
+def test_render_one_honours_embedded_profile(tmp_path, profile_space):
+    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    profile, exif_space, expected = {
+        "adobe": (_adobe_rgb_profile(srgb), 1, (113, 161, 92)),
+        "srgb": (srgb, 2, (128, 160, 96)),
+        "invalid": (b"not an ICC profile", 1, (128, 160, 96)),
+    }[profile_space]
+    source = tmp_path / "input.png"
+    output = tmp_path / "output.png"
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = 6
+    exif[ExifTags.IFD.Exif] = {ExifTags.Base.ColorSpace: exif_space}
+    Image.new("RGB", (2, 1), (128, 160, 96)).save(source, icc_profile=profile, exif=exif)
+
+    _render_one(str(source), str(output), False, "nop", Namespace())
+
+    with Image.open(output) as result:
+        assert result.size == (1, 2)
+        np.testing.assert_array_equal(np.asarray(result)[:, 0], [expected, expected])
 
 
 def test_ordered_dither_palette_exact():
@@ -115,6 +160,18 @@ def test_floyd_steinberg_preserves_linear_light_luminance():
         assert out_y == pytest.approx(target_y, abs=0.01)
 
 
+@pytest.mark.parametrize("scan", [floyd_steinberg_indices, floyd_steinberg_reference_indices])
+def test_floyd_steinberg_preserves_colour_next_to_diagonal_edge(scan):
+    left = np.array([0.68, 0.01, 0.07, 0.01, 0.23, 0], dtype=np.float32) @ PALETTE_LINEAR
+    right = np.array([0.59, 0, 0.04, 0.24, 0.12, 0.01], dtype=np.float32) @ PALETTE_LINEAR
+    y, x = np.indices((48, 64))
+    edge = 38 - y // 2
+    target = np.where((x < edge)[..., None], left, right)
+    output = PALETTE_LINEAR[scan(linear_to_srgb(target))]
+    patch = (y >= 16) & (x >= edge + 4) & (x < edge + 20)
+    np.testing.assert_allclose(output[patch].mean(axis=0), right, atol=0.006, rtol=0)
+
+
 @pytest.mark.skipif(load_extension() is None, reason="no C++ toolchain available")
 @pytest.mark.parametrize(
     "image",
@@ -143,7 +200,7 @@ def test_native_floyd_steinberg_custom_palette_matches_numpy_reference():
     )
     linear = srgb_to_linear(image).astype(np.float32)
     palette_linear = srgb_to_linear(palette).astype(np.float32)
-    reference = _floyd_steinberg_indices_numpy(linear, palette_linear, palette)
+    reference = _floyd_steinberg_indices_numpy(linear, palette_linear)
     assert np.array_equal(floyd_steinberg_indices(image, palette), reference)
     # The returned image must be palette-exact.
     out = floyd_steinberg(image, palette)

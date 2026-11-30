@@ -14,12 +14,10 @@ panel averages neighbouring colours; diffusing in sRGB or Lab makes the local
 average systematically too bright (measured worst-case +10.9 and +23.1 L* on
 flat neutral patches, against -0.6 for linear).
 
-The ink is *chosen* in sRGB, which is a different question from where the
-residual is carried. Lab selection collapses neutrals onto black and white --
-CIELab weights the chroma axes about three times as heavily as lightness
-relative to their ranges, so for a near-neutral pixel a chromatic ink is never
-nearest. Measured on an L* 0-100 neutral ramp: 3 inks and 6.7% chromatic under
-Lab selection, against 5 inks and 38-41% under sRGB, Oklab or linear.
+The Floyd-Steinberg kernels also choose the ink in linear light, without
+clipping the accumulated colour. Clipping hides channel errors from the ink
+choice and can produce solid blocks of the wrong colour. Alternating the scan
+direction each row reduces directional streaks along edges.
 
 `_floyd_steinberg_indices_numpy`, reachable as `floyd_steinberg_reference_indices`,
 is the reference specification for every accelerated backend, which must match
@@ -43,7 +41,7 @@ import numpy as np
 from ._cache import cache_dir
 
 from .native import load_extension
-from .palette import PALETTE_RGB_255, linear_to_oklab, linear_to_srgb, oklab_to_rgb, rgb_to_oklab, srgb_to_linear
+from .palette import PALETTE_RGB_255, linear_to_oklab, oklab_to_rgb, rgb_to_oklab, srgb_to_linear
 
 if TYPE_CHECKING:
     import torch
@@ -103,13 +101,12 @@ def _nearest_palette_index_oklab(lab: np.ndarray) -> np.ndarray:
 
 
 def floyd_steinberg(img: np.ndarray, palette: np.ndarray | None = None) -> np.ndarray:
-    """Floyd-Steinberg error diffusion, linear residual and sRGB ink choice.
+    """Serpentine Floyd-Steinberg error diffusion in linear light.
 
     Args:
         img: (H, W, 3) sRGB float in [0, 1].
         palette: optional ``(N, 3)`` sRGB palette in ``[0, 1]``. When ``None``
-            the canonical e-ink palette is used (and the accelerated backend
-            applies); a custom palette falls back to the pure-Python scan.
+            the canonical e-ink palette is used.
 
     Returns:
         (H, W, 3) palette-exact sRGB image.
@@ -136,20 +133,16 @@ def floyd_steinberg_indices(
         (H, W) uint8 palette indices in [0, N).
     """
     work = srgb_to_linear(np.asarray(img, dtype=np.float32)).astype(np.float32)
-    if palette is None:
-        palette_srgb = PALETTE_NP
-        palette_linear = PALETTE_LINEAR
-    else:
-        palette_srgb = np.asarray(palette, dtype=np.float32)
-        palette_linear = srgb_to_linear(palette_srgb).astype(np.float32)
+    palette_linear = (
+        PALETTE_LINEAR if palette is None else srgb_to_linear(np.asarray(palette, dtype=np.float32))
+    )
     extension = load_extension()
     if extension is None:
-        return _floyd_steinberg_indices_numpy(work, palette_linear, palette_srgb)
+        return _floyd_steinberg_indices_numpy(work, palette_linear)
     import torch
 
     return extension.floyd_steinberg_indices(
         torch.from_numpy(np.ascontiguousarray(work)),
-        torch.from_numpy(np.ascontiguousarray(palette_srgb)),
         torch.from_numpy(np.ascontiguousarray(palette_linear)),
     ).numpy()
 
@@ -170,33 +163,32 @@ def floyd_steinberg_reference_indices(img: np.ndarray) -> np.ndarray:
 def _floyd_steinberg_indices_numpy(
     work: np.ndarray,
     palette_linear: np.ndarray = PALETTE_LINEAR,
-    palette_srgb: np.ndarray = PALETTE_NP,
+    *,
+    noise: np.ndarray | None = None,
+    gates: dict[tuple[int, int], np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Reference scan. The native kernel must agree with this index for index.
-
-    Args:
-        work: (H, W, 3) linear-light float.
-        palette_linear: (N, 3) linear-light palette.
-        palette_srgb: (N, 3) sRGB palette, in which the ink is chosen.
-    """
+    """Reference scan in linear light. The native scan must agree index for index."""
     h, w, _ = work.shape
     work = work.copy()
     out = np.zeros((h, w), dtype=np.uint8)
     for y in range(h):
-        for x in range(w):
+        step = 1 if y % 2 == 0 else -1
+        for x in (range(w) if step == 1 else range(w - 1, -1, -1)):
             old = work[y, x]
-            idx = _nearest_palette_index(linear_to_srgb(np.clip(old, 0.0, 1.0)), palette_srgb)
+            pick = old if noise is None else old + noise[y, x]
+            idx = _nearest_palette_index(pick, palette_linear)
             out[y, x] = idx
             err = old - palette_linear[idx]
-            # Floyd-Steinberg error diffusion weights
-            if x + 1 < w:
-                work[y, x + 1] += err * (7.0 / 16.0)
+            forward, back = x + step, x - step
+            if 0 <= forward < w and (gates is None or gates[(0, step)][y, x]):
+                work[y, forward] += err * (7.0 / 16.0)
             if y + 1 < h:
-                if x > 0:
-                    work[y + 1, x - 1] += err * (3.0 / 16.0)
-                work[y + 1, x] += err * (5.0 / 16.0)
-                if x + 1 < w:
-                    work[y + 1, x + 1] += err * (1.0 / 16.0)
+                if 0 <= back < w and (gates is None or gates[(1, -step)][y, x]):
+                    work[y + 1, back] += err * (3.0 / 16.0)
+                if gates is None or gates[(1, 0)][y, x]:
+                    work[y + 1, x] += err * (5.0 / 16.0)
+                if 0 <= forward < w and (gates is None or gates[(1, step)][y, x]):
+                    work[y + 1, forward] += err * (1.0 / 16.0)
     return out
 
 
@@ -870,7 +862,6 @@ def blue_noise_dither_rgb(
 
             i = extension.floyd_steinberg_indices(
                 torch.from_numpy(np.ascontiguousarray(d)),
-                torch.from_numpy(PALETTE_NP),
                 torch.from_numpy(PALETTE_LINEAR),
             ).numpy()
 
@@ -916,7 +907,6 @@ def blue_noise_dither_lab(
 
             i = extension.floyd_steinberg_indices(
                 torch.from_numpy(np.ascontiguousarray(d)),
-                torch.from_numpy(PALETTE_NP),
                 torch.from_numpy(PALETTE_LINEAR),
             ).numpy()
 
@@ -989,7 +979,6 @@ def blue_noise_floyd_steinberg_indices(img: np.ndarray, strength: float = 0.05) 
     return extension.blue_noise_floyd_steinberg_indices(
         torch.from_numpy(np.ascontiguousarray(work)),
         torch.from_numpy(np.ascontiguousarray(noise)),
-        torch.from_numpy(PALETTE_NP),
         torch.from_numpy(PALETTE_LINEAR),
     ).numpy()
 
@@ -998,24 +987,7 @@ def _blue_noise_floyd_steinberg_indices_numpy(
     work: np.ndarray, noise: np.ndarray
 ) -> np.ndarray:
     """Reference scan. The native kernel must agree with this index for index."""
-    h, w, _ = work.shape
-    work = work.copy()
-    indices = np.zeros((h, w), dtype=np.uint8)
-    for y in range(h):
-        for x in range(w):
-            old = work[y, x]
-            index = _nearest_palette_index(linear_to_srgb(np.clip(old + noise[y, x], 0.0, 1.0)))
-            indices[y, x] = index
-            error = old - PALETTE_LINEAR[index]
-            if x + 1 < w:
-                work[y, x + 1] += error * (7.0 / 16.0)
-            if y + 1 < h:
-                if x > 0:
-                    work[y + 1, x - 1] += error * (3.0 / 16.0)
-                work[y + 1, x] += error * (5.0 / 16.0)
-                if x + 1 < w:
-                    work[y + 1, x + 1] += error * (1.0 / 16.0)
-    return indices
+    return _floyd_steinberg_indices_numpy(work, noise=noise)
 
 
 # Sobel kernels for the baseline edge map.
@@ -1078,6 +1050,9 @@ def edge_map(img: np.ndarray) -> np.ndarray:
     return np.clip(cached / scale, 0.0, 1.0)
 
 
+_FLOYD_GATE_DIRECTIONS = ((0, 1), (0, -1), (1, -1), (1, 0), (1, 1))
+
+
 def _edge_gate(edge: np.ndarray, threshold: float) -> dict[tuple[int, int], np.ndarray]:
     """Per-direction boolean maps: may error cross from here to there?
 
@@ -1092,7 +1067,7 @@ def _edge_gate(edge: np.ndarray, threshold: float) -> dict[tuple[int, int], np.n
     """
     height, width = edge.shape
     gates = {}
-    for dy, dx in ((0, 1), (1, -1), (1, 0), (1, 1)):
+    for dy, dx in _FLOYD_GATE_DIRECTIONS:
         ys = slice(max(dy, 0), height + min(dy, 0))
         xs = slice(max(dx, 0), width + min(dx, 0))
         shifted = np.full((height, width), np.nan, dtype=np.float32)
@@ -1121,29 +1096,7 @@ def _edge_gated_floyd_steinberg_indices_numpy(
     Returns:
         (H, W) uint8 palette indices in [0, len(PALETTE_NP)).
     """
-    h, w, _ = work.shape
-    work = work.copy()
-    indices = np.zeros((h, w), dtype=np.uint8)
-    right = gates[(0, 1)]
-    below_left = gates[(1, -1)]
-    below = gates[(1, 0)]
-    below_right = gates[(1, 1)]
-    for y in range(h):
-        for x in range(w):
-            old = work[y, x]
-            index = _nearest_palette_index(linear_to_srgb(np.clip(old, 0.0, 1.0)))
-            indices[y, x] = index
-            error = old - PALETTE_LINEAR[index]
-            if x + 1 < w and right[y, x]:
-                work[y, x + 1] += error * (7.0 / 16.0)
-            if y + 1 < h:
-                if x > 0 and below_left[y, x]:
-                    work[y + 1, x - 1] += error * (3.0 / 16.0)
-                if below[y, x]:
-                    work[y + 1, x] += error * (5.0 / 16.0)
-                if x + 1 < w and below_right[y, x]:
-                    work[y + 1, x + 1] += error * (1.0 / 16.0)
-    return indices
+    return _floyd_steinberg_indices_numpy(work, gates=gates)
 
 
 def edge_gate_floyd_steinberg(
@@ -1158,8 +1111,8 @@ def edge_gate_floyd_steinberg(
     donor keeps its tone rather than bleeding it into the far side. On a flat
     region the gate is always open and the scan is exactly Floyd-Steinberg.
 
-    The residual is still carried in linear light and the ink still chosen in
-    sRGB, as in the plain kernel; only where the error may travel changes.
+    Both ink selection and error diffusion use linear light, as in the plain
+    kernel; only where the error may travel changes.
 
     Args:
         img: (H, W, 3) sRGB float in [0, 1].
@@ -1191,11 +1144,10 @@ def edge_gate_floyd_steinberg_indices(img: np.ndarray, threshold: float = 0.15) 
         return _edge_gated_floyd_steinberg_indices_numpy(work, gates)
     import torch
 
-    gate_stack = np.stack([gates[(0, 1)], gates[(1, -1)], gates[(1, 0)], gates[(1, 1)]])
+    gate_stack = np.stack([gates[direction] for direction in _FLOYD_GATE_DIRECTIONS])
     return extension.edge_gate_floyd_steinberg_indices(
         torch.from_numpy(np.ascontiguousarray(work)),
         torch.from_numpy(np.ascontiguousarray(gate_stack)),
-        torch.from_numpy(PALETTE_NP),
         torch.from_numpy(PALETTE_LINEAR),
     ).numpy()
 
@@ -1626,7 +1578,9 @@ KERNELS = {
 def _render_one(input: str, out: str, fit: bool, kernel: str, args: argparse.Namespace) -> str:
     """Dither one image with one kernel and save it. Runs in a worker process."""
     import numpy as np
-    from PIL import Image, ImageOps, UnidentifiedImageError
+    from PIL import Image, UnidentifiedImageError
+
+    from .image import fit_to_frame, load_srgb
 
     input_path = Path(input)
     out_path = Path(out) if out else input_path.with_suffix(f".{kernel}.png")
@@ -1636,15 +1590,13 @@ def _render_one(input: str, out: str, fit: bool, kernel: str, args: argparse.Nam
         return str(out_path)
 
     try:
-        with Image.open(input_path) as handle:
-            image = ImageOps.exif_transpose(handle).convert("RGB")
-            if fit:
-                from .image import fit_to_frame
-
-                image = fit_to_frame(image)
-            img = np.asarray(image, dtype=np.float32) / 255.0
+        image = load_srgb(input_path)
     except UnidentifiedImageError:
         return ""
+
+    if fit:
+        image = fit_to_frame(image)
+    img = np.asarray(image, dtype=np.float32) / 255.0
 
     if fit:
         import torch
