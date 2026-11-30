@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+dist/
+*.anneal.pt
+*.annealed.png
+*.gradient.pt
+*.gradient.png
+*.hybrid.png
+*.DS_Store
