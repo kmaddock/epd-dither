@@ -547,144 +547,6 @@ def dizzy_dither_indices(
     return indices.to(torch.uint8).cpu().numpy()
 
 
-def _gaussian_kernel_1d(sigma: float, device, dtype):
-    """A scipy-compatible Gaussian kernel (truncated at four standard deviations)."""
-    import torch
-
-    radius = int(4.0 * sigma + 0.5)
-    x = torch.arange(-radius, radius + 1, device=device, dtype=dtype)
-    kernel = torch.exp(-0.5 * (x / sigma) ** 2)
-    return kernel / kernel.sum()
-
-
-def iterative_error_dither(
-    img: np.ndarray,
-    iterations: int = 40,
-    sigma: float = 0.35,
-    damping: float = 0.95,
-    blue_noise: float = 0.3,
-    device: str | None = None,
-) -> np.ndarray:
-    """Iteratively drive the *blurred* dither towards the blurred image.
-
-    Descends ||G*(source - dithered)||^2 by pushing the blurred residual back
-    through the same Gaussian, so a pixel is judged by the colour its
-    neighbourhood mixes to rather than by its own value. The image wraps at
-    its edges.
-
-    Args:
-        img: (H, W, 3) sRGB float in [0, 1].
-        iterations: Number of synchronous error-compensation updates.
-        sigma: Blur radius, in pixels, standing in for the eye's mixing. Below about
-            0.18 the kernel rounds to a single tap and no error moves between pixels.
-        damping: Total travel of the accumulated correction, spread over the iterations.
-        blue_noise: Peak jitter on the ink decision, in Oklab L units. Quality degrades
-            sharply above about 0.4.
-        device: Torch device; defaults to CUDA, then MPS, then CPU.
-
-    Returns:
-        (H, W, 3) palette-exact sRGB image.
-    """
-    if iterations < 0:
-        raise ValueError("iterations must be non-negative")
-
-    import torch
-    import torch.nn.functional as functional
-
-    if device is None:
-        device = (
-            "cuda" if torch.cuda.is_available()
-            else "mps" if torch.backends.mps.is_available()
-            else "cpu"
-        )
-    torch_device = torch.device(device)
-
-    palette_srgb = torch.from_numpy(PALETTE_NP).to(torch_device)
-    palette_linear = torch.from_numpy(PALETTE_LINEAR).to(torch_device)
-
-    def to_linear(srgb):
-        srgb = srgb.clamp(0.0, 1.0)
-        return torch.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
-
-    def to_oklab(linear):
-        # No [0, 1] clamp: the accumulator runs out of gamut, and clipping a channel
-        # rotates the hue. The signed cube root extends Oklab smoothly instead.
-        def cube_root(x):
-            return x.sign() * x.abs() ** (1 / 3)
-
-        r, g, b = linear.unbind(-1)
-        long = cube_root(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-        medium = cube_root(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-        short = cube_root(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-        return torch.stack(
-            [
-                0.2104542553 * long + 0.7936177850 * medium - 0.0040720468 * short,
-                1.9779984951 * long - 2.4285922050 * medium + 0.4505937099 * short,
-                0.0259040371 * long + 0.7827717662 * medium - 0.8086757660 * short,
-            ],
-            dim=-1,
-        )
-
-    def oklab_to_linear(oklab):
-        lightness, a, b = oklab.unbind(-1)
-        long = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3
-        medium = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3
-        short = (lightness - 0.0894841775 * a - 1.2914855480 * b) ** 3
-        return torch.stack(
-            [
-                4.0767416621 * long - 3.3077115913 * medium + 0.2309699292 * short,
-                -1.2684380046 * long + 2.6097574011 * medium - 0.3413193965 * short,
-                -0.0041960863 * long - 0.7034186147 * medium + 1.7076147010 * short,
-            ],
-            dim=-1,
-        )
-
-    palette_oklab = to_oklab(palette_linear)
-
-    # The jitter perturbs the ink decision but never the error the loop measures, so a
-    # persistent sub-threshold error flips an ink instead of settling in as a bias. The
-    # chroma axes span about a tenth of the L range, so they take a tenth of the jitter.
-    height, width, _ = img.shape
-    axis_scale = np.array([1.0, 1.0, 1.0], dtype=np.float32) * blue_noise
-    jitter = np.stack(
-        [_tiled_blue_noise(height, width, channel) for channel in range(3)], axis=-1
-    ).astype(np.float32)
-    jitter = oklab_to_linear(torch.from_numpy(jitter * axis_scale).to(torch_device))
-
-    def nearest_index(linear):
-        blue_linear = linear + jitter
-        return (blue_linear[..., None, :] - palette_linear).square().sum(-1).argmin(-1)
-
-    # One Gaussian of sigma*sqrt(2) is the two the gradient calls for, composed.
-    kernel = _gaussian_kernel_1d(sigma * np.sqrt(2.0), torch_device, torch.float32)
-    radius = kernel.numel() // 2
-
-    def mix(hwc):
-        # (H, W, 3) -> (1, 3, H, W): the channels are groups, never blurred together.
-        planes = hwc.permute(2, 0, 1).unsqueeze(0)
-        planes = functional.pad(planes, (radius, radius, 0, 0), mode="circular")
-        planes = functional.conv2d(planes, kernel.view(1, 1, 1, -1).expand(3, 1, 1, -1), groups=3)
-        planes = functional.pad(planes, (0, 0, radius, radius), mode="circular")
-        planes = functional.conv2d(planes, kernel.view(1, 1, -1, 1).expand(3, 1, -1, 1), groups=3)
-        return planes.squeeze(0).permute(1, 2, 0)
-
-    source = to_linear(
-        torch.from_numpy(np.ascontiguousarray(img, dtype=np.float32)).to(torch_device)
-    )
-    blurred_source = to_oklab(mix(source))
-    target = source.clone()
-    step = damping #/ max(iterations, 1)
-
-    for _ in range(iterations):
-        dithered = palette_linear[nearest_index(target)]
-        error = blurred_source - to_oklab(mix(dithered))
-        # The perceptual error becomes a linear-light displacement of this pixel's colour.
-        desired = oklab_to_linear(to_oklab(target) + error)
-        target += step * mix(desired - target)
-        #target += step * mix(oklab_to_linear(error))
-    return palette_srgb[nearest_index(target)].cpu().numpy()
-
-
 def bayer_matrix(size: int = 8) -> np.ndarray:
     """Generate a Bayer ordered-dither matrix of the given power-of-2 size."""
     m = np.array([[0.0]])
@@ -1723,7 +1585,6 @@ KERNELS = {
     "floyd-steinberg-reference": lambda img, args: PALETTE_NP[
         floyd_steinberg_reference_indices(img)
     ],
-    "iterative": lambda img, args: iterative_error_dither(img, iterations=args.iterations),
     "ordered": lambda img, args: ordered_dither(img, size=args.size),
     #"blue-noise-rgb": lambda img, args: blue_noise_dither_rgb(
     #    img,
@@ -1812,7 +1673,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="fit the image to the panel frame and gamut map it",
     )
-    parser.add_argument("--iterations", type=int, default=40, help="iterative kernel only")
     parser.add_argument("--size", type=int, default=8, help="ordered kernel Bayer size")
     parser.add_argument(
         "--noise-strength",

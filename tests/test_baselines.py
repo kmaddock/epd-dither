@@ -18,7 +18,7 @@ from dither.baselines import (
     floyd_steinberg,
     floyd_steinberg_indices,
     halftone_dither,
-    iterative_error_dither,
+    main,
     ordered_dither,
 )
 from dither.native import load_extension
@@ -41,17 +41,18 @@ def test_floyd_steinberg_palette_exact():
         assert vals <= set(np.round(PALETTE_NP[:, c] * 255).astype(int).tolist())
 
 
-def test_iterative_error_dither_palette_exact():
-    img = np.random.default_rng(0).random((8, 8, 3), dtype=np.float32)
-    out = iterative_error_dither(img, iterations=4)
-    assert out.shape == img.shape
-    assert np.all(np.any(np.all(out[..., None, :] == PALETTE_NP, axis=-1), axis=-1))
-
-
-def test_iterative_error_dither_zero_iterations_is_nearest_palette():
-    img = np.random.default_rng(1).random((4, 5, 3), dtype=np.float32)
-    out = iterative_error_dither(img, iterations=0)
-    assert np.all(np.any(np.all(out[..., None, :] == PALETTE_NP, axis=-1), axis=-1))
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        (["--kernel", "iterative"], "invalid choice: 'iterative'"),
+        (["--iterations", "4"], "unrecognized arguments: --iterations 4"),
+    ],
+)
+def test_cli_rejects_removed_iterative_options(options, error, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["input.png", *options])
+    assert exc.value.code == 2
+    assert error in capsys.readouterr().err
 
 
 def test_ordered_dither_palette_exact():

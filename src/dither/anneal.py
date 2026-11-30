@@ -21,19 +21,16 @@ disjoint the quadratic term collapses to a precomputed per-pixel constant. The
 bilateral single-pixel path uses optional fused CUDA or Metal kernels. CPU is
 also a supported device; `--device` overrides automatic accelerator selection.
 
-By default the optimizer descends greedily: a proposed ink is taken exactly when
-it lowers the objective. Measured on this loss the greedy path reaches a lower
-energy than the Metropolis schedule at every seed tried, and it is monotone by
-construction. `--metropolis` restores stochastic uphill acceptance, which still
-has a role if a future objective has a basin worth escaping.
+The CLI defaults to Metropolis acceptance with a starting temperature of 0.01.
+Use `--greedy` to accept only moves that lower the objective.
 
 Proposals are drawn from the ideal ink weighting by default: the same simplex
 coverage mix the coverage dither solves, clamped so no ink is impossible and
 renormalized. This concentrates annealing effort on the inks that matter at
 each pixel instead of sampling uniformly over all six.
 
-`--blue-noise-proposals` draws the proposal variate from the panel's blue-noise
-mask instead of white noise, rolled by a fresh random offset every phase. The
+By default the CLI draws the proposal variate from the panel's blue-noise mask
+instead of white noise, rolled by a fresh random offset every phase. The
 mask is a permutation of the uniform ranks, so the ink distribution is
 unchanged; what changes is that neighbouring pixels' picks are anti-correlated
 rather than independent, which is the same spatial character the coverage
@@ -48,19 +45,6 @@ source target. Because the guidance is fixed, the filter stays linear in
 the render -- the incremental reconstruction and the exact phase deltas are
 untouched -- while the spatial kernel is modulated by the target's own edge
 structure, so the dither is not scored against an ink mix smeared across an edge.
-
-Greedy single-pixel descent reaches a discrete local minimum where no one-pixel
-change lowers the objective, and then stops: measured on a photograph its
-acceptance rate collapses to about 0.3%. That is a combinatorial barrier, not a
-thermal one, which is why `--metropolis` (which accepts *uphill single* moves)
-never helped. `--move-set` takes the other route and moves several adjacent
-pixels as one unit, scored by one exact joint delta so their interaction is
-included rather than approximated. A joint move can be downhill where no member
-is downhill alone, so grouped descent keeps going after single-pixel descent has
-frozen. `quad-transpose` (swap two of four adjacent pixels) is the best measured;
-`single` remains the default and is bit-for-bit the original optimizer. Because
-the move set changes the phase lattice, and so the schedule, it is part of the
-objective for a resume rather than a free choice on reload.
 
 The preview shows the source target alongside the current palette-exact dither,
 initial dither, and reconstruction. New frames are
@@ -94,18 +78,6 @@ from .baselines import (
     coverage_dither_indices_torch,
 )
 from .image import fit_to_frame
-from .grouped import (
-    LAYOUTS,
-    MOVE_SETS,
-    SINGLE,
-    apply_group,
-    candidate_layouts,
-    joint_group_delta,
-    move_rule,
-    phase_grid,
-    pitch_for,
-    propose_group,
-)
 from .gamut import gamut_map_to_panel
 from .palette import (
     NUM_COLOURS,
@@ -131,6 +103,7 @@ ALPHA_KERNEL_SIZE = 31
 DEFAULT_LUMA_WEIGHT = 2.0
 DEFAULT_CHROMA_WEIGHT = 1.0
 DEFAULT_SWEEPS = 100
+DEFAULT_TEMPERATURE = 0.01
 # Per-sweep perturbation of the reconstruction-scale weights, as a fraction of
 # each weight: `jitter=0.5` gives each scale a factor in `[0.5, 1.5]`, then the
 # group is renormalized to the original sum so the objective's scale (and so the
@@ -473,46 +446,6 @@ class ReconstructionEnergy:
             self._guided_cache = self._guided_kernel(a, b)
             self._guided_cache_key = (a, b)
         return self._guided_cache
-
-    def guided_kernel_at(
-        self, rows: torch.Tensor, cols: torch.Tensor
-    ) -> torch.Tensor:
-        """Guided tap weights at arbitrary pixels, `(S, n, window, window)`.
-
-        The public entry point for callers outside the per-phase hot loop -- the
-        grouped-move scorer in `dither.grouped` gathers a whole phase's members
-        in one call, because its members are not one lattice and so cannot use
-        the single-slot `_guided_kernel_cached` memo.
-
-        Only meaningful under `bilateral`; the Gaussian path has tap weights
-        that depend on the offset alone, so callers use the kernel instead.
-        """
-        if not self.bilateral:
-            raise ValueError("guided tap weights require the bilateral filter")
-        return self._guided_kernel_at(rows, cols)
-
-    def phase_offsets(self, pitch: int) -> list[tuple[int, int]]:
-        """Every lattice phase offset for a tile spacing of `pitch`.
-
-        `phases` is the `window`-spaced case the single-pixel path uses; this is
-        the general form the grouped-move path needs, where a group is wider
-        than one pixel and so needs a slightly wider lattice to stay disjoint
-        from its neighbours.
-        """
-        return [(a, b) for a in range(pitch) for b in range(pitch)]
-
-    def grouped_phase_coords(
-        self, pitch: int, a: int, b: int, members: tuple[tuple[int, int], ...]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Group origins for one phase on a `pitch`-spaced lattice."""
-        return phase_grid(
-            self,
-            pitch,
-            a,
-            b,
-            max(row for row, _ in members),
-            max(col for _, col in members),
-        )
 
     def _blur(self, x: torch.Tensor, kernel: torch.Tensor) -> torch.Tensor:
         """Zero-padded spatial blur of a `(3, H, W)` tensor.
@@ -1257,11 +1190,8 @@ def uniform_proposals(
             device=current.device, dtype=torch.int32,
         )
     else:
-        # The variate is flattened over the phase's pixels; the single-pixel path
-        # passes a shape that already matches, but the grouped path passes
-        # `(k, R, C)` current against `(k*R*C,)` variates, so match the shape.
         alternate = (
-            (variate.reshape(current.shape) * (NUM_COLOURS - 1))
+            (variate * (NUM_COLOURS - 1))
             .floor()
             .to(torch.int32)
             + 1
@@ -1586,8 +1516,10 @@ def validate_state(
         raise ValueError("state source hash does not match the source image")
     if shape is not None and tuple(state.get("shape", ())) != tuple(shape):
         raise ValueError("state shape does not match the fitted image")
+    stored = state.get("settings", {})
+    if stored.get("move_set", "single") != "single":
+        raise ValueError("cannot resume a checkpoint created with grouped moves")
     if settings is not None:
-        stored = state.get("settings", {})
         # A key absent from the stored settings was not part of the objective
         # when the state was written, so the current default is the right
         # interpretation -- that is what lets a state saved before an option
@@ -1634,13 +1566,6 @@ class AnnealSettings:
     greedy: bool = True
     bilateral: bool = False
     range_sigma: float = DEFAULT_RANGE_SIGMA
-    # Which pixels a proposal may move together. `SINGLE` is the historical
-    # one-pixel-per-site move set; the grouped sets move 2 or 4 adjacent pixels
-    # as one unit, which lets greedy descent escape the discrete local minimum
-    # a single-pixel move set freezes at. Part of the objective *and* the
-    # schedule (a wider group needs a wider lattice, so the phase count
-    # changes), so it must match for a resume.
-    move_set: str = SINGLE
     # Randomize the reconstruction-scale weights once per sweep, so the
     # landscape keeps shifting under the optimizer instead of letting it settle
     # into one basin. Unlike `greedy`, this changes the *trajectory* and makes
@@ -1658,9 +1583,8 @@ class AnnealSettings:
 
     def as_dict(self) -> dict:
         # `greedy` is deliberately absent: it selects the descent rule, not the
-        # objective, so a state saved before greedy existed still resumes (the
-        # CLI flag then decides which rule the continued run uses). Everything
-        # here must match for a resume, per `validate_state`.
+        # objective, and can be overridden on resume. Everything here must match
+        # for a resume, per `validate_state`.
         return {
             "kernel_sizes": list(self.kernel_sizes),
             "scale_weights": list(self.scale_weights),
@@ -1677,7 +1601,6 @@ class AnnealSettings:
             "skip_gamut_map": self.skip_gamut_map,
             "bilateral": self.bilateral,
             "range_sigma": self.range_sigma,
-            "move_set": self.move_set,
             "stochastic_weights": self.stochastic_weights,
             "weight_jitter": self.weight_jitter,
         }
@@ -1774,26 +1697,6 @@ class Annealer:
         )
 
         self.phase_count = len(self.energy.phases())
-        # Grouped-move state. `single` keeps the historical lattice and phase
-        # count exactly; a grouped move set widens the lattice just enough that
-        # a group's kernel footprint stays inside its own tile, so neighbouring
-        # groups are disjoint and their exact joint deltas add. That also sets
-        # the phase count, and so the temperature schedule.
-        self.move_set = settings.move_set
-        self.layout, self.group_rule, self.oriented = move_rule(self.move_set)
-        self.members = LAYOUTS[self.layout]
-        self.grouped = self.move_set != SINGLE
-        if self.grouped:
-            self.pitch = pitch_for(self.energy, self.move_set)
-            self._phase_offsets = self.energy.phase_offsets(self.pitch)
-            self.phase_count = len(self._phase_offsets)
-            self._layout_candidates = candidate_layouts(self.move_set)
-            # The pitch is the widest candidate's, so every orientation is
-            # scored against the same lattice and the phase count never moves.
-            self._grid_cache: dict[
-                tuple[int, int, tuple[tuple[int, int], ...]],
-                tuple[torch.Tensor, torch.Tensor],
-            ] = {}
         # The importance-sampling proposal distribution is a pre-process step:
         # it is derived once from the fixed target and reused for every phase.
         # When disabled, proposals fall back to uniform random inks.
@@ -1849,7 +1752,6 @@ class Annealer:
             fused_bilateral
             and self.device.type in ("cuda", "mps")
             and energy.hvs_model in ("bilateral", "alpha-stable")
-            and not self.grouped
             and energy.window <= 31
             and len(energy.kernels) <= 8
             and self.indices.is_contiguous()
@@ -1896,12 +1798,7 @@ class Annealer:
         ordering = torch.randperm(
             self.phase_count, generator=order_generator, device=self.device
         )
-        # `single` uses the `window`-spaced lattice; a grouped move set uses the
-        # wider one its layout needs, which is why the offsets are not just
-        # `energy.phases()`.
-        phases = (
-            self._phase_offsets if self.grouped else self.energy.phases()
-        )
+        phases = self.energy.phases()
         # One batched host copy instead of 225 scalar `int()` reads; the
         # permutation is identical, but the queue is not drained per element.
         return [phases[index] for index in ordering.cpu().tolist()], order_generator
@@ -1954,8 +1851,6 @@ class Annealer:
         """
         if self.stats.phase_index >= self.phase_count:
             self._finish_sweep()
-        if self.grouped:
-            return self._run_grouped_phase()
         a, b = self._phase_order[self.stats.phase_index]
         rows, cols = self.energy.phase_coords(a, b)
         count = rows.numel() * cols.numel()
@@ -2107,168 +2002,6 @@ class Annealer:
         if self.stats.phase_index >= self.phase_count:
             self._finish_sweep()
 
-    # -- one grouped phase -------------------------------------------------
-    def _group_grid(
-        self, a: int, b: int, members: tuple[tuple[int, int], ...]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Group origins for one phase, cached per `(phase, layout)`.
-
-        An oriented move set changes its layout every phase, so the cache is
-        keyed by the layout as well as the offsets.
-        """
-        key = (a, b, members)
-        grid = self._grid_cache.get(key)
-        if grid is None:
-            grid = self.energy.grouped_phase_coords(self.pitch, a, b, members)
-            self._grid_cache[key] = grid
-        return grid
-
-    def _draw_layout(self) -> None:
-        """Adopt this phase's group orientation, for an oriented move set."""
-        if not self.oriented:
-            return
-        index = int(
-            torch.randint(
-                len(self._layout_candidates), (1,),
-                generator=self.generator, device=self.device,
-            )
-        )
-        drawn = self._layout_candidates[index]
-        if drawn is not self.members:
-            self.members = drawn
-
-    @torch.no_grad()
-    def _run_grouped_phase(self) -> dict:
-        """Propose, score and apply one phase of grouped moves.
-
-        Structurally the same as the single-pixel path, with two differences.
-        The group's members are scored *together*, by one exact joint delta per
-        group, so the interaction between adjacent pixels is included rather
-        than approximated. And acceptance is per group, not per pixel: a group
-        is taken whole when the joint delta is downhill, which is what lets a
-        move that no single pixel could make be taken at all.
-
-        Greedy over grouped moves is still monotone, because a group is only
-        applied when its own exact joint delta is non-positive and groups are
-        disjoint.
-        """
-        self._draw_layout()
-        members = self.members
-        a, b = self._phase_order[self.stats.phase_index]
-        rows, cols = self._group_grid(a, b, members)
-        groups = rows.numel() * cols.numel()
-        temperature = self.temperature()
-        self.stats.temperature = temperature
-        if groups == 0:
-            self._advance_phase()
-            return {"accepted": 0, "proposed": 0, "temperature": temperature}
-
-        member_rows, member_cols = self._member_coords(rows, cols, members)
-        current = self.indices[member_rows, member_cols]  # (k, R, C)
-        variate = (
-            blue_noise_variate(
-                self.blue_noise,
-                member_rows.reshape(-1),
-                member_cols.reshape(-1),
-                self.generator,
-            )
-            if self.blue_noise is not None
-            else None
-        )
-        proposed = propose_group(
-            current,
-            self.move_set,
-            self.generator,
-            distribution=self.distribution,
-            pixel_flat=member_rows.reshape(-1) * self.energy.width
-            + member_cols.reshape(-1),
-            energy=self.energy,
-            variate=variate,
-        )
-
-        # One exact joint delta per group. Groups are `pitch` apart with the
-        # pitch chosen so a group's footprint stays inside its own tile, so the
-        # per-group deltas add exactly and one pass scores the whole phase.
-        delta = joint_group_delta(
-            self.energy,
-            self.indices,
-            rows,
-            cols,
-            self.pitch,
-            proposed,
-            self.padded_residual,
-            members,
-        )
-        if self.greedy:
-            accepted = delta <= 0.0
-        else:
-            uniform = torch.rand(groups, generator=self.generator, device=self.device)
-            accepted = metropolis_accept(delta, temperature, uniform)
-
-        # A group is accepted or rejected whole, so the per-pixel counters take
-        # the group decision across its members. A group only counts as downhill
-        # when it actually changed an ink: a `transpose` of two equal inks is a
-        # no-op that scores a zero delta and must not inflate the count.
-        changed = (
-            proposed.reshape(len(members), groups)
-            != current.reshape(len(members), groups)
-        )
-        self._downhill = self._downhill + (
-            (delta <= 0.0) & accepted & changed.any(0)
-        ).sum()
-        self._uphill = self._uphill + ((delta > 0.0) & accepted).sum()
-        self.stats.proposals += groups * len(members)
-
-        apply_group(
-            self.energy,
-            self.padded_residual,
-            self.indices,
-            rows,
-            cols,
-            self.pitch,
-            proposed,
-            accepted,
-            members,
-        )
-        energy_tensor = self._current_energy + torch.where(
-            accepted, delta, 0.0
-        ).sum()
-        # See the single-pixel path: with stochastic weights on, the active
-        # `energy_tensor` is not comparable to the true `_best_energy`, so the
-        # best-state update is deferred to `_finish_sweep`.
-        if not self.stochastic_weights:
-            improved = energy_tensor < self._best_energy
-            self._best_energy = torch.where(
-                improved, energy_tensor, self._best_energy
-            )
-            if not self.greedy:
-                self._best_indices.copy_(
-                    torch.where(improved, self.indices, self._best_indices)
-                )
-        self._current_energy = energy_tensor
-        self.stats.current_energy = 0.0  # refreshed by `sync_stats`
-
-        self._advance_phase()
-        return {
-            "accepted": int(accepted.sum()),
-            "proposed": groups,
-            "temperature": temperature,
-        }
-
-    def _member_coords(
-        self,
-        rows: torch.Tensor,
-        cols: torch.Tensor,
-        members: tuple[tuple[int, int], ...],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`(k, R, C)` absolute coordinate grids, one plane per group member."""
-        shape = (rows.numel(), cols.numel())
-        member_rows = torch.stack([rows + row for row, _ in members], dim=0)
-        member_cols = torch.stack([cols + col for _, col in members], dim=0)
-        return (
-            member_rows[:, :, None].expand(len(members), *shape),
-            member_cols[:, None, :].expand(len(members), *shape),
-        )
     def sync_stats(self) -> None:
         """Copy device-side counters into the Python-visible `stats`.
 
@@ -2430,9 +2163,7 @@ class Annealer:
             cooling_sweeps=self.cooling_sweeps,
             total_sweeps=self.sweeps,
             phase_order=np.array(
-                [a * self.pitch + b for a, b in self._phase_order]
-                if self.grouped
-                else [a * self.energy.window + b for a, b in self._phase_order],
+                [a * self.energy.window + b for a, b in self._phase_order],
                 dtype=np.int32,
             ),
             seed=self.seed,
@@ -2917,7 +2648,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="length of the cooling schedule (default: matches finite sweeps, else 100)",
     )
     parser.add_argument(
-        "--temperature", type=float, default=None, help="override calibrated T0"
+        "--temperature", type=float, default=None,
+        help=f"starting temperature (default: {DEFAULT_TEMPERATURE:g} for a fresh run; "
+        "use 0 to calibrate for a fresh run)",
     )
     parser.add_argument(
         "--min-temperature-ratio", type=float, default=None
@@ -2995,9 +2728,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--importance-sample",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="propose inks from the ideal-coverage distribution instead of uniformly",
+        help="propose inks from the ideal-coverage distribution instead of uniformly "
+        "(enabled for fresh runs)",
     )
     parser.add_argument(
         "--min-ink-probability",
@@ -3007,37 +2741,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--blue-noise-proposals",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help="draw the proposal variate from the blue-noise mask, rolled by a "
-        "fresh random offset each phase, instead of white noise",
+        "fresh random offset each phase, instead of white noise (enabled for fresh runs)",
     )
     parser.add_argument(
         "--metropolis",
         dest="greedy",
         action="store_false",
         default=None,
-        help="accept uphill moves stochastically instead of the default greedy descent",
+        help="accept uphill moves stochastically (default for fresh runs)",
     )
     parser.add_argument(
-        "--move-set",
-        choices=list(MOVE_SETS),
+        "--greedy",
+        dest="greedy",
+        action="store_true",
         default=None,
-        help="pixels a proposal may move together (default: single). Greedy "
-        "single-pixel descent freezes at a discrete local minimum where no "
-        "one-pixel change lowers the objective; a grouped set moves adjacent "
-        "pixels as one unit and keeps descending. `quad-transpose` (swap two "
-        "of four adjacent pixels) is the best measured, and `pair-swap` is "
-        "the literal adjacent-pair swap.",
+        help="accept only downhill moves instead of using Metropolis acceptance",
     )
     parser.add_argument(
         "--stochastic-weights",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help="randomize the reconstruction-scale weights once per sweep, so the "
         "landscape keeps shifting under the optimizer instead of letting it "
         "settle into one basin (Wronski's trick). The true objective is "
-        "unchanged; only the landscape the hot loop descends moves.",
+        "unchanged (enabled for fresh runs).",
+
     )
     parser.add_argument(
         "--weight-jitter",
@@ -3105,6 +2836,10 @@ def resolve_settings(
         `(settings, seed, min_temperature_ratio, temperature)`.
     """
     stored = (resume_state or {}).get("settings", {}) if resume_state else {}
+    fresh = resume_state is None
+    saved_temperature = (resume_state or {}).get("t0")
+    # Checkpoints do not store the acceptance rule, but greedy runs save t0=0.
+    default_greedy = not fresh and (saved_temperature is None or saved_temperature <= 0)
 
     def pick(explicit, key, fallback):
         if explicit is not None:
@@ -3141,9 +2876,9 @@ def resolve_settings(
             pick(args.chroma_weight, "chroma_weight", DEFAULT_CHROMA_WEIGHT)
         ),
         chunk=int(pick(args.chunk, "chunk", 0)),
-        greedy=bool(pick(args.greedy, "greedy", True)),
+        greedy=args.greedy if args.greedy is not None else default_greedy,
         importance_sample=bool(
-            pick(args.importance_sample, "importance_sample", False)
+            pick(args.importance_sample, "importance_sample", fresh)
         ),
         min_ink_probability=float(
             pick(
@@ -3153,14 +2888,13 @@ def resolve_settings(
             )
         ),
         blue_noise_proposals=bool(
-            pick(args.blue_noise_proposals, "blue_noise_proposals", False)
+            pick(args.blue_noise_proposals, "blue_noise_proposals", fresh)
         ),
         skip_gamut_map=bool(pick(args.skip_gamut_map, "skip_gamut_map", False)),
         bilateral=model == "bilateral",
         range_sigma=float(pick(args.range_sigma, "range_sigma", DEFAULT_RANGE_SIGMA)),
-        move_set=str(pick(args.move_set, "move_set", SINGLE)),
         stochastic_weights=bool(
-            pick(args.stochastic_weights, "stochastic_weights", False)
+            pick(args.stochastic_weights, "stochastic_weights", fresh)
         ),
         weight_jitter=float(
             pick(args.weight_jitter, "weight_jitter", DEFAULT_WEIGHT_JITTER)
@@ -3181,7 +2915,7 @@ def resolve_settings(
     temperature = (
         args.temperature
         if args.temperature is not None
-        else (resume_state or {}).get("t0")
+        else (DEFAULT_TEMPERATURE if fresh else saved_temperature)
     )
     return settings, seed, min_ratio, temperature
 

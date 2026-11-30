@@ -1307,7 +1307,8 @@ def _session(seed: int = 0) -> anneal.Annealer:
     return anneal.Annealer(energy, settings, indices=indices, seed=seed, sweeps=4)
 
 
-def test_state_round_trip_preserves_everything(tmp_path):
+@pytest.mark.parametrize("legacy_single_pixel", [False, True])
+def test_state_round_trip_preserves_everything(tmp_path, legacy_single_pixel):
     session = _session()
     session.run_phase()
     session.run_phase()
@@ -1317,6 +1318,9 @@ def test_state_round_trip_preserves_everything(tmp_path):
         shape=(17, 19),
         settings=session.settings.as_dict(),
     )
+    assert "move_set" not in state["settings"]
+    if legacy_single_pixel:
+        state["settings"]["move_set"] = "single"
     path = tmp_path / "out.anneal.pt"
     anneal.save_state(path, state)
     loaded = anneal.load_state(path)
@@ -1370,6 +1374,18 @@ def test_validate_state_rejects_mismatches():
     bad_gamut["gamut_map_version"] = "old"
     with pytest.raises(ValueError):
         anneal.validate_state(bad_gamut)
+
+
+def test_validate_state_rejects_grouped_move_checkpoint():
+    session = _session()
+    state = session.state(
+        source_path="input.jpg",
+        source_hash="abc",
+        shape=(17, 19),
+        settings={**session.settings.as_dict(), "move_set": "quad-transpose"},
+    )
+    with pytest.raises(ValueError, match="cannot resume.*grouped moves"):
+        anneal.validate_state(state, settings=session.settings.as_dict())
 
 
 def test_atomic_save_keeps_previous_state_on_failure(tmp_path):
@@ -1553,6 +1569,29 @@ def test_batch_flag_parses():
     assert anneal.build_parser().parse_args(["input.jpg"]).batch is False
 
 
+def test_cli_annealing_defaults_can_be_overridden():
+    args = anneal.build_parser().parse_args([
+        "input.jpg", "--no-importance-sample", "--no-blue-noise-proposals",
+        "--greedy", "--no-stochastic-weights", "--temperature", "0.05",
+    ])
+    settings, _, _, temperature = anneal.resolve_settings(args, None)
+    assert not settings.importance_sample
+    assert not settings.blue_noise_proposals
+    assert settings.greedy
+    assert not settings.stochastic_weights
+    assert temperature == pytest.approx(0.05)
+
+
+def test_cli_resume_keeps_legacy_defaults():
+    args = anneal.build_parser().parse_args(["--resume", "state.pt"])
+    settings, _, _, temperature = anneal.resolve_settings(args, {"t0": 0.0})
+    assert not settings.importance_sample
+    assert not settings.blue_noise_proposals
+    assert settings.greedy
+    assert not settings.stochastic_weights
+    assert temperature == 0.0
+
+
 # ---------------------------------------------------------------------------
 # Output path resolution (--out may name a directory)
 # ---------------------------------------------------------------------------
@@ -1568,11 +1607,10 @@ def test_cli_resumes_proposal_settings_and_preserves_output(tmp_path, monkeypatc
     out = tmp_path / "separate output.png"
     state_path = Path(f"{out}.anneal.pt")
     Image.linear_gradient("L").resize((36, 36)).save(source)
-    options = ["--batch", "--device", "cpu", "--metropolis"]
+    options = ["--batch", "--device", "cpu"]
 
     assert anneal.main([
-        str(source), "--out", str(out), "--sweeps", "1",
-        "--importance-sample", "--blue-noise-proposals", *options,
+        str(source), "--out", str(out), "--sweeps", "1", *options,
     ]) == 0
     assert anneal.main(["--resume", str(state_path), "--sweeps", "2", *options]) == 0
 
@@ -1580,6 +1618,8 @@ def test_cli_resumes_proposal_settings_and_preserves_output(tmp_path, monkeypatc
     assert state["sweep"] == 2
     assert state["settings"]["importance_sample"]
     assert state["settings"]["blue_noise_proposals"]
+    assert state["settings"]["stochastic_weights"]
+    assert state["t0"] == pytest.approx(0.01)
     assert not source.with_suffix(".annealed.png").exists()
     with Image.open(out) as image:
         assert {rgb for _, rgb in image.convert("RGB").getcolors()} <= set(PALETTE_RGB_255)
