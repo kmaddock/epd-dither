@@ -1,7 +1,10 @@
 """Tests for the palette module."""
 
 import numpy as np
+import torch
+from scipy.spatial import ConvexHull
 
+from dither.gamut import gamut_map_to_panel
 from dither.palette import (
     NUM_COLOURS,
     PALETTE_RGB_255,
@@ -41,6 +44,18 @@ def test_panel_gamut_excludes_saturated_srgb():
     for primary in np.eye(3):
         colour = srgb_to_linear(primary)
         assert (colour @ normals.T + offsets).max() > 0.0
+
+
+def test_gamut_mapping_keeps_blue_green_highlights_reproducible():
+    # A cyan ramp spans the dark and bright faces shared by green and blue.
+    scale = torch.linspace(0.05, 1.0, 64)
+    srgb = torch.tensor([0.3, 0.9, 1.0])[:, None] * scale
+    mapped = gamut_map_to_panel(srgb[:, None, :])[:, 0, :].T.numpy()
+
+    inks = srgb_to_linear(np.array(PALETTE_RGB_255, dtype=np.float64) / 255.0)
+    hull = ConvexHull(inks).equations
+    distances = srgb_to_linear(mapped) @ hull[:, :3].T + hull[:, 3]
+    assert distances.max() <= 1e-6
 
 
 def test_palette_has_six_colours():

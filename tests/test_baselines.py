@@ -241,8 +241,8 @@ def test_edge_gate_floyd_steinberg_flat_matches_plain():
     )
 
 
-def test_edge_gate_floyd_steinberg_stops_at_a_hard_edge():
-    """Error must not cross a black/white contour: the dark side stays dark."""
+def test_edge_gate_floyd_steinberg_reduces_bleed_at_a_hard_edge():
+    """Gating should keep the dark side darker than the plain scan does."""
     img = np.zeros((32, 32, 3), dtype=np.float32)
     img[:, 16:] = 1.0
     out = edge_gate_floyd_steinberg(img, threshold=0.05)
@@ -298,6 +298,29 @@ def test_edge_gate_dizzy_flat_matches_plain():
         dizzy_dither_indices(img, device="cpu", edge_threshold=0.15),
         dizzy_dither_indices(img, device="cpu"),
     )
+
+
+@pytest.mark.parametrize("kernel", ["edge-floyd-steinberg", "dizzy", "edge-dizzy"])
+def test_diffusion_preserves_channel_means_on_diagonal_stripes(kernel, monkeypatch):
+    from dither import baselines
+
+    light = np.array([0.54, 0.01, 0.09, 0.12, 0.23, 0.01], dtype=np.float32) @ PALETTE_LINEAR
+    dark = np.array([0.71, 0, 0.02, 0.10, 0.17, 0], dtype=np.float32) @ PALETTE_LINEAR
+    y, x = np.indices((64, 96))
+    target = np.where((((x + 2 * y) % 21) < 10)[..., None], dark, light)
+    image = linear_to_srgb(target)
+
+    def render():
+        if kernel == "edge-floyd-steinberg":
+            return edge_gate_floyd_steinberg_indices(image)
+        return dizzy_dither_indices(
+            image, device="cpu", edge_threshold=0.15 if kernel == "edge-dizzy" else None,
+        )
+
+    indices = render()
+    np.testing.assert_allclose((PALETTE_LINEAR[indices] - target).mean((0, 1)), 0, atol=0.008)
+    monkeypatch.setattr(baselines, "load_extension", lambda: None)
+    np.testing.assert_array_equal(render(), indices)
 
 
 # ---------------------------------------------------------------------------

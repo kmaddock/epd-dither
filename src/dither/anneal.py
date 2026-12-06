@@ -88,7 +88,7 @@ from .palette import (
 
 # Older checkpoints may have targeted pixels decoded without colour management.
 STATE_VERSION = 2
-GAMUT_MAP_VERSION = "gamut_map_to_panel:v1"
+GAMUT_MAP_VERSION = "gamut_map_to_panel:v2"
 PALETTE_VERSION = "spectra6-nominal:v1"
 
 DEFAULT_KERNEL_SIZES = (3, 7, 15)

@@ -65,7 +65,10 @@ The same crop from the Sam photo, shown before and after each method.
 | --- | --- |
 | Original | ![Original Sam crop](./docs/Sam.jpeg) |
 | Gamut remap only (no dithering) | ![Sam crop with colours mapped to the panel](./docs/Sam.nop.png) |
-| Edge-aware Floyd–Steinberg | ![Sam crop with edge-gated Floyd–Steinberg dithering](./docs/Sam.floyd-steinberg.png) |
+| Floyd–Steinberg | ![Sam crop with Floyd–Steinberg dithering](./docs/Sam.floyd-steinberg.png) |
+| Edge-aware Floyd–Steinberg | ![Sam crop with edge-gated Floyd–Steinberg dithering](./docs/Sam.edge-floyd-steinberg.png) |
+| Dizzy | ![Sam crop with Dizzy dithering](./docs/Sam.dizzy.png) |
+| Edge-aware Dizzy | ![Sam crop with edge-gated Dizzy dithering](./docs/Sam.edge-dizzy.png) |
 | Bayer dither | ![Sam crop with Bayer coverage dithering](./docs/Sam.coverage-ordered.png) |
 | Dizzy dither | ![Sam crop with Dizzy coverage dithering](./docs/Sam.coverage-dizzy.png) |
 | Halftone | ![Sam crop with halftoning](./docs/Sam.halftone.png) |
@@ -88,7 +91,6 @@ The PNG contains only palette RGB values. An accompanying `<output>.anneal.pt` s
 ./anneal.sh --resume 'output photo.png.anneal.pt' --sweeps 200
 ```
 
-Checkpoints saved before input colour management was added cannot be resumed; start a fresh run from the original photo.
 
 `--sweeps` is the total sweep target, not the number of additional sweeps. Use `--sweeps 0` to run until interrupted. Photos are resized to fit 1600×1200 (or 1200×1600 in portrait), preserving aspect ratio. Panel gamut mapping is enabled by default; use `--skip-gamut-map` to disable it.
 

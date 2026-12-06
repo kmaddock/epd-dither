@@ -39,13 +39,14 @@ inline int64_t nearest_index(
 // palette_linear: (N, 3) float32, in linear light.
 // noise: (H, W, 3) float32 offsets on the ink decision only, or an empty tensor.
 // gates: (5, H, W) bool, in the order right, left, below-left, below, below-right,
-//   or an empty tensor for the ungated kernel. A closed gate drops that term.
+//   or an empty tensor for the ungated kernel. Closed gates redirect error.
 // Returns (H, W) uint8 palette indices.
 static torch::Tensor scan(
     torch::Tensor linear,
     torch::Tensor palette_linear,
     torch::Tensor noise,
-    torch::Tensor gates) {
+    torch::Tensor gates,
+    bool conserve_at_boundary = false) {
   TORCH_CHECK(linear.dim() == 3 && linear.size(2) == 3, "linear must be (H, W, 3)");
   TORCH_CHECK(palette_linear.dim() == 2 && palette_linear.size(1) == 3, "palette must be (N, 3)");
   TORCH_CHECK(palette_linear.size(0) <= 255, "palette must fit in uint8 indices");
@@ -110,8 +111,8 @@ static torch::Tensor scan(
         pick_b += offset[2];
       }
 
-      const int64_t index = nearest_index(linear_data, colours, pick_r, pick_g, pick_b);
       const int64_t position = y * width + x;
+      const int64_t index = nearest_index(linear_data, colours, pick_r, pick_g, pick_b);
       index_data[position] = static_cast<uint8_t>(index);
 
       const float error_r = old_r - linear_data[index * 3 + 0];
@@ -121,31 +122,50 @@ static torch::Tensor scan(
       const int64_t forward = x + step;
       const int64_t back = x - step;
       const bool has_forward = 0 <= forward && forward < width;
-      if (has_forward && (!gate_data || gate_data[side_gate * plane + position])) {
-        float* side = row + forward * 3;
-        side[0] += error_r * (7.0f / 16.0f);
-        side[1] += error_g * (7.0f / 16.0f);
-        side[2] += error_b * (7.0f / 16.0f);
+      const bool has_back = next_row && 0 <= back && back < width;
+      const bool has_diagonal = next_row && has_forward;
+      bool send_side = has_forward && (!gate_data || gate_data[side_gate * plane + position]);
+      bool send_back = has_back && (!gate_data || gate_data[back_gate * plane + position]);
+      bool send_below = next_row && (!gate_data || gate_data[3 * plane + position]);
+      bool send_diagonal = has_diagonal && (!gate_data || gate_data[forward_gate * plane + position]);
+      float scale = 1.0f / 16.0f;
+      if (gate_data || conserve_at_boundary) {
+        const int total = 7 * has_forward + 3 * has_back + 5 * (next_row != nullptr) + has_diagonal;
+        const int allowed = 7 * send_side + 3 * send_back + 5 * send_below + send_diagonal;
+        const int budget = conserve_at_boundary ? total : 16;
+        if (allowed) {
+          scale = static_cast<float>(total) / (allowed * budget);
+        } else if (total) {
+          send_side = has_forward;
+          send_back = has_back;
+          send_below = next_row != nullptr;
+          send_diagonal = has_diagonal;
+          scale = 1.0f / budget;
+        }
       }
-      if (next_row != nullptr) {
-        if (0 <= back && back < width && (!gate_data || gate_data[back_gate * plane + position])) {
-          float* below_back = next_row + back * 3;
-          below_back[0] += error_r * (3.0f / 16.0f);
-          below_back[1] += error_g * (3.0f / 16.0f);
-          below_back[2] += error_b * (3.0f / 16.0f);
-        }
-        if (!gate_data || gate_data[3 * plane + position]) {
-          float* below = next_row + x * 3;
-          below[0] += error_r * (5.0f / 16.0f);
-          below[1] += error_g * (5.0f / 16.0f);
-          below[2] += error_b * (5.0f / 16.0f);
-        }
-        if (has_forward && (!gate_data || gate_data[forward_gate * plane + position])) {
-          float* below_forward = next_row + forward * 3;
-          below_forward[0] += error_r * (1.0f / 16.0f);
-          below_forward[1] += error_g * (1.0f / 16.0f);
-          below_forward[2] += error_b * (1.0f / 16.0f);
-        }
+      if (send_side) {
+        float* side = row + forward * 3;
+        side[0] += error_r * (7.0f * scale);
+        side[1] += error_g * (7.0f * scale);
+        side[2] += error_b * (7.0f * scale);
+      }
+      if (send_back) {
+        float* below_back = next_row + back * 3;
+        below_back[0] += error_r * (3.0f * scale);
+        below_back[1] += error_g * (3.0f * scale);
+        below_back[2] += error_b * (3.0f * scale);
+      }
+      if (send_below) {
+        float* below = next_row + x * 3;
+        below[0] += error_r * (5.0f * scale);
+        below[1] += error_g * (5.0f * scale);
+        below[2] += error_b * (5.0f * scale);
+      }
+      if (send_diagonal) {
+        float* below_forward = next_row + forward * 3;
+        below_forward[0] += error_r * scale;
+        below_forward[1] += error_g * scale;
+        below_forward[2] += error_b * scale;
       }
     }
   }
@@ -167,7 +187,13 @@ torch::Tensor edge_gate_floyd_steinberg_indices(
   return scan(linear, palette_linear, torch::Tensor(), gates);
 }
 
+torch::Tensor finish_dizzy_indices(
+    torch::Tensor linear, torch::Tensor palette_linear, torch::Tensor gates) {
+  return scan(linear, palette_linear, torch::Tensor(), gates, true);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("finish_dizzy_indices", &finish_dizzy_indices, "Diffuse and quantise deferred Dizzy pixels");
   m.def(
       "floyd_steinberg_indices",
       &floyd_steinberg_indices,

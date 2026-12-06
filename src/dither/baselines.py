@@ -166,8 +166,9 @@ def _floyd_steinberg_indices_numpy(
     *,
     noise: np.ndarray | None = None,
     gates: dict[tuple[int, int], np.ndarray] | None = None,
+    conserve_at_boundary: bool = False,
 ) -> np.ndarray:
-    """Reference scan in linear light. The native scan must agree index for index."""
+    """Reference linear-light scan; the native scan must agree index for index."""
     h, w, _ = work.shape
     work = work.copy()
     out = np.zeros((h, w), dtype=np.uint8)
@@ -180,15 +181,32 @@ def _floyd_steinberg_indices_numpy(
             out[y, x] = idx
             err = old - palette_linear[idx]
             forward, back = x + step, x - step
-            if 0 <= forward < w and (gates is None or gates[(0, step)][y, x]):
-                work[y, forward] += err * (7.0 / 16.0)
-            if y + 1 < h:
-                if 0 <= back < w and (gates is None or gates[(1, -step)][y, x]):
-                    work[y + 1, back] += err * (3.0 / 16.0)
-                if gates is None or gates[(1, 0)][y, x]:
-                    work[y + 1, x] += err * (5.0 / 16.0)
-                if 0 <= forward < w and (gates is None or gates[(1, step)][y, x]):
-                    work[y + 1, forward] += err * (1.0 / 16.0)
+            has_forward = 0 <= forward < w
+            has_row = y + 1 < h
+            has_back = has_row and 0 <= back < w
+            has_diagonal = has_row and has_forward
+            side = has_forward and (gates is None or gates[(0, step)][y, x])
+            below_back = has_back and (gates is None or gates[(1, -step)][y, x])
+            below = has_row and (gates is None or gates[(1, 0)][y, x])
+            below_forward = has_diagonal and (gates is None or gates[(1, step)][y, x])
+            total = 7 * has_forward + 3 * has_back + 5 * has_row + has_diagonal
+            allowed = 7 * side + 3 * below_back + 5 * below + below_forward
+            budget = total if conserve_at_boundary else 16
+            scale = np.float32(1 / 16)
+            if allowed:
+                scale = np.float32(total / (allowed * budget))
+            elif total:
+                # Prefer an open route, but do not discard the entire residual.
+                side, below_back, below, below_forward = has_forward, has_back, has_row, has_diagonal
+                scale = np.float32(1 / budget)
+            if side:
+                work[y, forward] += err * (np.float32(7) * scale)
+            if below_back:
+                work[y + 1, back] += err * (np.float32(3) * scale)
+            if below:
+                work[y + 1, x] += err * (np.float32(5) * scale)
+            if below_forward:
+                work[y + 1, forward] += err * scale
     return out
 
 
@@ -384,7 +402,9 @@ def dizzy_dither(
             neighbour whose Sobel edge strength differs from the donor's by
             more than this receives nothing, and the donor's share is
             renormalised over the neighbours that remain. None is the plain
-            kernel, which diffuses everywhere.
+            kernel, which diffuses everywhere. In nearest-ink mode, a final
+            serpentine pass diffuses the residual from pixels with no reachable
+            neighbour, preferring open gates but falling back if all are closed.
         coverage: Choose inks by solved coverage against a blue-noise variate
             rather than by nearest palette colour. Each pixel's accumulator
             colour is solved for the ink proportions whose linear-light mix
@@ -460,8 +480,9 @@ def dizzy_dither_indices(
     # the neighbour at (dy, dx) is allowed only where their edge strengths sit
     # within the threshold. The map is built once and rolled with the shares,
     # so the per-layer cost is a single extra multiply.
-    if edge_threshold is not None:
-        edge = torch.from_numpy(edge_map(img)).to(torch_device)
+    edge_strength = edge_map(img) if edge_threshold is not None else None
+    if edge_strength is not None:
+        edge = torch.from_numpy(edge_strength).to(torch_device)
         open_directions = {
             (dy, dx): (torch.roll(edge, shifts=(-dy, -dx), dims=(0, 1)) - edge).abs()
             <= edge_threshold
@@ -505,7 +526,6 @@ def dizzy_dither_indices(
                 (accumulator[..., None, :] - palette_linear).square().sum(-1).argmin(-1)
             ).to(torch.int32)
         error = accumulator - palette_linear[ink]
-        indices = torch.where(active, ink, indices)
 
         # Deliver it: each pending neighbour receives its weight's share of the
         # error, renormalised over the weights of the neighbours still pending.
@@ -521,6 +541,10 @@ def dizzy_dither_indices(
             * (open_directions[(dy, dx)].float() if open_directions else 1.0)
             for (dy, dx), weight in directions
         )
+        if not coverage:
+            # Leave pixels with no reachable neighbour for the finishing scan.
+            active &= reach > 0
+        indices = torch.where(active, ink, indices)
         incoming = torch.zeros_like(accumulator)
         for (dy, dx), weight in directions:
             targets = torch.roll(mask, shifts=(-dy, -dx), dims=(0, 1)) > layer
@@ -536,7 +560,23 @@ def dizzy_dither_indices(
         # ink they chose and nothing that happens later can disturb it.
         accumulator = torch.where(active.unsqueeze(-1), palette_linear[ink], accumulator)
 
-    return indices.to(torch.uint8).cpu().numpy()
+    if coverage:
+        return indices.to(torch.uint8).cpu().numpy()
+
+    # The accumulator now contains selected inks and the remaining unquantised
+    # colours. Scan it once more so the residual can also adjust nearby inks.
+    work = accumulator.cpu().numpy()
+    gates = _edge_gate(edge_strength, edge_threshold) if edge_threshold is not None else None
+    extension = load_extension()
+    if extension is None or not hasattr(extension, "finish_dizzy_indices"):
+        return _floyd_steinberg_indices_numpy(work, gates=gates, conserve_at_boundary=True)
+    gate_stack = (
+        torch.from_numpy(np.stack([gates[d] for d in _FLOYD_GATE_DIRECTIONS]))
+        if gates is not None else torch.empty(0, dtype=torch.bool)
+    )
+    return extension.finish_dizzy_indices(
+        torch.from_numpy(work), torch.from_numpy(PALETTE_LINEAR), gate_stack,
+    ).numpy()
 
 
 def bayer_matrix(size: int = 8) -> np.ndarray:
@@ -1061,9 +1101,8 @@ def _edge_gate(edge: np.ndarray, threshold: float) -> dict[tuple[int, int], np.n
     the donor's error belongs to the donor's side. One map per Floyd-Steinberg
     direction, each shifted so `gate[dy, dx][y, x]` answers the question for
     the pixel at (y, x) and its neighbour at (y+dy, x+dx). Out-of-frame
-    neighbours have no edge strength to differ from, so their gates are held
-    open: the scan's own bounds checks already skip them, and closing them
-    would silently drop the error of every border pixel.
+    neighbours have no edge strength to differ from; the scan excludes them
+    from both delivery and gate normalisation.
     """
     height, width = edge.shape
     gates = {}
@@ -1084,10 +1123,8 @@ def _edge_gated_floyd_steinberg_indices_numpy(
 ) -> np.ndarray:
     """Reference scan for the edge-gated kernel; the native port must match it.
 
-    Identical to the plain Floyd-Steinberg scan except that each of the four
-    diffusion terms is multiplied by the gate between donor and target. Error
-    that has nowhere to go is simply dropped: the donor keeps its tone rather
-    than bleeding it across a contour, which is the point.
+    Redistribute the in-frame Floyd-Steinberg weights over open gates. If all
+    in-frame gates are closed, use ordinary weights rather than losing error.
 
     Args:
         work: (H, W, 3) linear-light float.
@@ -1102,14 +1139,12 @@ def _edge_gated_floyd_steinberg_indices_numpy(
 def edge_gate_floyd_steinberg(
     img: np.ndarray, threshold: float = 0.15
 ) -> np.ndarray:
-    """Floyd-Steinberg whose error stops at image edges.
+    """Floyd-Steinberg that steers error away from image edges.
 
-    A Sobel edge map of the source is computed first, and each of the four
-    diffusion terms is gated by it: error crosses from a pixel to a neighbour
-    only when the two sit at similar edge strengths. Across a contour the
-    strengths differ sharply, the gate closes, and the error is dropped -- the
-    donor keeps its tone rather than bleeding it into the far side. On a flat
-    region the gate is always open and the scan is exactly Floyd-Steinberg.
+    A Sobel edge map controls each of the four diffusion terms. Error is sent
+    preferentially to neighbours with similar edge strengths; when no gate
+    is open, ordinary weights avoid dropping the residual and shifting colour.
+    On a flat image the scan is exactly Floyd-Steinberg.
 
     Both ink selection and error diffusion use linear light, as in the plain
     kernel; only where the error may travel changes.
@@ -1649,7 +1684,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=float,
         default=0.15,
         help="edge kernels: how much the edge map may differ between donor and "
-        "target before error diffusion is gated off",
+        "target before that route is deprioritised for error diffusion",
     )
     parser.add_argument(
         "--chroma-noise-strength",

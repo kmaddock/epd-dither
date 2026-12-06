@@ -188,9 +188,9 @@ def panel_gamut_halfspaces() -> tuple[np.ndarray, np.ndarray]:
     With six vertices the faces are cheap to enumerate directly: take the plane
     through each triple and keep it when every remaining ink lies on one side.
     """
-    # float32: near-black inks sit ~6e-4 in linear light, where float32 rounding
-    # is the same size as the plane test itself.
-    points = srgb_to_linear(np.array(PALETTE_RGB_255, dtype=np.float32) / 255.0)
+    # Classify faces in float64: float32 rounding can put a vertex on the
+    # wrong side of its own plane and cause a real face to be discarded.
+    points = srgb_to_linear(np.array(PALETTE_RGB_255, dtype=np.float64) / 255.0)
     normals: list[np.ndarray] = []
     offsets: list[float] = []
     for i, j, k in combinations(range(points.shape[0]), 3):

@@ -1578,6 +1578,39 @@ def test_batch_flag_parses():
     assert anneal.build_parser().parse_args(["input.jpg"]).batch is False
 
 
+@pytest.mark.parametrize("explicit_batch", [False, True])
+def test_cli_runs_headless_without_pygame(tmp_path, monkeypatch, capsys, explicit_batch):
+    import builtins
+
+    from PIL import Image
+
+    from dither import baselines
+
+    real_import = builtins.__import__
+
+    def without_pygame(name, *args, **kwargs):
+        if name == "pygame":
+            if explicit_batch:
+                pytest.fail("--batch must not attempt to import pygame")
+            raise ImportError("pygame unavailable")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_pygame)
+    mask = np.random.default_rng(0).random((36, 36), dtype=np.float32)
+    monkeypatch.setattr(baselines, "blue_noise_mask", lambda: mask)
+    source = tmp_path / "input.png"
+    out = tmp_path / "output.png"
+    Image.linear_gradient("L").resize((36, 36)).save(source)
+    options = ["--batch"] if explicit_batch else []
+
+    assert anneal.main([
+        str(source), "--out", str(out), "--sweeps", "1", "--device", "cpu", *options,
+    ]) == 0
+    assert out.exists()
+    assert anneal.load_state(Path(f"{out}.anneal.pt"))["sweep"] == 1
+    assert ("running in batch mode" in capsys.readouterr().err) == (not explicit_batch)
+
+
 def test_cli_annealing_defaults_can_be_overridden():
     args = anneal.build_parser().parse_args([
         "input.jpg", "--no-importance-sample", "--no-blue-noise-proposals",
