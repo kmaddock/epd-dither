@@ -1865,7 +1865,7 @@ class Annealer:
                 from .anneal_graph import BilateralPhaseGraphs
 
                 self._cuda_graph_runner = BilateralPhaseGraphs(self)
-            if self._cuda_graph_runner.run_phase(a, b):
+            if self._cuda_graph_runner.run_phase(self, a, b):
                 self.stats.proposals += count
                 self.stats.current_energy = 0.0
                 self._advance_phase()

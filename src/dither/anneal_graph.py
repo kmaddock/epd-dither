@@ -15,7 +15,6 @@ class BilateralPhaseGraphs:
     """Cache independent graphs by lattice shape, with live device controls."""
 
     def __init__(self, annealer: Annealer) -> None:
-        self.annealer = annealer
         self.controls = torch.empty(
             len(annealer.energy.kernels) + 3, device=annealer.device
         )
@@ -24,10 +23,9 @@ class BilateralPhaseGraphs:
         self.sweep = -1
         self.disabled = False
 
-    def _prepare_sweep(self) -> None:
+    def _prepare_sweep(self, annealer: Annealer) -> None:
         from .anneal import scheduled_temperature
 
-        annealer = self.annealer
         if self.sweep == annealer.stats.sweep:
             return
         self.schedule = torch.tensor(
@@ -49,12 +47,11 @@ class BilateralPhaseGraphs:
 
     @torch.no_grad()
     def _core(
-        self, base_rows: torch.Tensor, base_cols: torch.Tensor,
+        self, annealer: Annealer, base_rows: torch.Tensor, base_cols: torch.Tensor,
         row_offset: int, col_offset: int,
     ) -> None:
         from .anneal import blue_noise_variate, sample_proposals, uniform_proposals
 
-        annealer = self.annealer
         energy = annealer.energy
         pixel_rows = base_rows + self.controls[-2].to(torch.int32)
         pixel_cols = base_cols + self.controls[-1].to(torch.int32)
@@ -96,8 +93,9 @@ class BilateralPhaseGraphs:
                     torch.where(improved, annealer.indices, annealer._best_indices)
                 )
 
-    def _capture(self, row_offset: int, col_offset: int) -> torch.cuda.CUDAGraph:
-        annealer = self.annealer
+    def _capture(
+        self, annealer: Annealer, row_offset: int, col_offset: int,
+    ) -> torch.cuda.CUDAGraph:
         energy = annealer.energy
         rows, cols = energy.phase_coords(row_offset, col_offset)
         shape = (rows.numel(), cols.numel())
@@ -120,7 +118,7 @@ class BilateralPhaseGraphs:
             with torch.cuda.stream(self.stream):
                 try:
                     for _ in range(3):
-                        self._core(base_rows, base_cols, row_offset, col_offset)
+                        self._core(annealer, base_rows, base_cols, row_offset, col_offset)
                 finally:
                     for buffer, initial in zip(buffers, saved):
                         buffer.copy_(initial)
@@ -131,25 +129,25 @@ class BilateralPhaseGraphs:
         graph.register_generator_state(annealer.generator)
         try:
             with torch.cuda.graph(graph, stream=self.stream):
-                self._core(base_rows, base_cols, row_offset, col_offset)
+                self._core(annealer, base_rows, base_cols, row_offset, col_offset)
         finally:
             caller.wait_stream(self.stream)
             annealer.generator.set_state(generator_state)
         graph._anneal_inputs = (base_rows, base_cols, *buffers)
         return graph
 
-    def run_phase(self, row_offset: int, col_offset: int) -> bool:
+    def run_phase(self, annealer: Annealer, row_offset: int, col_offset: int) -> bool:
         """Replay one phase, or return False if capture is unavailable."""
         if self.disabled:
             return False
-        self._prepare_sweep()
-        self.controls.copy_(self.schedule[self.annealer.stats.phase_index])
-        rows, cols = self.annealer.energy.phase_coords(row_offset, col_offset)
+        self._prepare_sweep(annealer)
+        self.controls.copy_(self.schedule[annealer.stats.phase_index])
+        rows, cols = annealer.energy.phase_coords(row_offset, col_offset)
         shape = (rows.numel(), cols.numel())
         graph = self.graphs.get(shape)
         if graph is None:
             try:
-                graph = self._capture(row_offset, col_offset)
+                graph = self._capture(annealer, row_offset, col_offset)
             except (RuntimeError, AttributeError) as error:
                 self.disabled = True
                 self.graphs.clear()

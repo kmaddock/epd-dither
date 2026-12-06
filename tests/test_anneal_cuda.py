@@ -1,5 +1,7 @@
 """CUDA/Metal reference parity for the optional fused bilateral phase backends."""
 
+import gc
+import weakref
 from contextlib import contextmanager, nullcontext
 from types import ModuleType
 
@@ -218,6 +220,28 @@ def _session(target, indices, *, fused, greedy=False, graphs=False, model="bilat
         indices=indices, seed=11, sweeps=3, temperature=0.01, fused_bilateral=fused,
         cuda_graphs=graphs,
     )
+
+
+def test_graph_runner_does_not_keep_finished_annealer_alive(monkeypatch):
+    from dither.anneal_graph import BilateralPhaseGraphs
+
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *, device: None)
+    target = torch.zeros((3, 23, 31), device="cpu")
+    indices = torch.zeros((23, 31), device="cpu", dtype=torch.int32)
+    session = _session(target, indices, fused=False)
+    session._cuda_graph_runner = BilateralPhaseGraphs(session)
+    session_ref = weakref.ref(session)
+    runner_ref = weakref.ref(session._cuda_graph_runner)
+
+    gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del session
+        assert session_ref() is None
+        assert runner_ref() is None
+    finally:
+        if gc_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize("model", ["bilateral", "alpha-stable"])
