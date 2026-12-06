@@ -9,6 +9,7 @@ import importlib.util
 import os
 import sys
 import warnings
+from contextlib import ExitStack
 from pathlib import Path
 from types import ModuleType
 
@@ -21,12 +22,41 @@ from .native import _ensure_compiler_on_path, _visual_studio_environment
 def load_extension() -> ModuleType | None:
     """Build once per source/toolchain version, or use the PyTorch fallback."""
     import torch
-    from torch.utils.cpp_extension import CUDA_HOME, load
+    from torch.utils import cpp_extension
+
+    cuda_home = cpp_extension.CUDA_HOME
+    if sys.platform == "win32" and torch.version.cuda and not os.environ.get("CUDA_HOME"):
+        version = torch.version.cuda
+        candidates = [
+            os.environ.get("CUDA_PATH_V" + version.replace(".", "_")),
+            str(Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+                / "NVIDIA GPU Computing Toolkit" / "CUDA" / ("v" + version)),
+        ]
+        for candidate in candidates:
+            if candidate and (Path(candidate) / "bin" / "nvcc.exe").is_file():
+                cuda_home = candidate
+                break
+    with ExitStack() as dll_directories:
+        if cuda_home != cpp_extension.CUDA_HOME:
+            dll_directories.callback(setattr, cpp_extension, "CUDA_HOME", cpp_extension.CUDA_HOME)
+            cpp_extension.CUDA_HOME = cuda_home
+        if sys.platform == "win32" and cuda_home is not None:
+            # Python's extension loader does not search PATH for dependent DLLs.
+            for directory in (Path(cuda_home) / "bin", Path(cuda_home) / "bin" / "x64"):
+                if directory.is_dir():
+                    dll_directories.enter_context(os.add_dll_directory(str(directory)))
+        return _load_extension(cuda_home)
+
+
+def _load_extension(cuda_home: str | None) -> ModuleType | None:
+    import torch
+    from torch.utils.cpp_extension import load
 
     sources = [Path(__file__).parent / "csrc" / name for name in (
         "anneal_bilateral.cpp", "anneal_bilateral.cu"
     )]
     identity = torch.__version__ + (sys.implementation.cache_tag or "")
+    identity += repr(cuda_home)
     identity += os.environ.get("TORCH_CUDA_ARCH_LIST", repr([
         torch.cuda.get_device_capability(device) for device in range(torch.cuda.device_count())
     ]))
@@ -58,10 +88,10 @@ def load_extension() -> ModuleType | None:
         except (ImportError, OSError):
             continue
     if sys.platform == "win32":
-        environment = _visual_studio_environment(version="[17.0,18.0)", toolset="14.29")
+        environment = _visual_studio_environment(version="[17.0,18.0)")
         if environment is not None:
             os.environ.update(environment)
-    if CUDA_HOME is None or not _ensure_compiler_on_path():
+    if cuda_home is None or not _ensure_compiler_on_path():
         warnings.warn(
             "CUDA toolkit or C++ compiler unavailable; using PyTorch bilateral phases",
             stacklevel=2,

@@ -79,6 +79,15 @@ The same crop from the Sam photo, shown before and after each method.
 
 GPU kernel support is implemented for Metal and CUDA. This completes the default simulated annealing pass in about 10 s, tested on M3 Pro and RTX 3090.
 
+The fused CUDA extension requires a CUDA toolkit matching PyTorch (currently CUDA
+13.0 / cu130) and a C++ compiler. On Windows, install the CUDA 13.0 toolkit and
+Visual Studio 2022 C++ build tools. The loader prefers the installed toolkit matching
+PyTorch over a stale `CUDA_PATH`; set `CUDA_HOME` to explicitly select a custom
+toolkit. It registers the toolkit's runtime DLL directories for both cached imports
+and new builds, and caches binaries separately for each toolkit path. Adding the
+toolkit to `PATH` alone is not sufficient for Python's DLL loader. If the extension
+cannot load, annealing uses the PyTorch implementation.
+
 ## Colour Spaces
 
 Colour is mixed in linear space, which gives better results (to my eyes) and is physically correct. The option to measure colour difference in OKlab is available.

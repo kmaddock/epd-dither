@@ -1,9 +1,87 @@
 """CUDA/Metal reference parity for the optional fused bilateral phase backends."""
 
+from contextlib import contextmanager, nullcontext
+from types import ModuleType
+
 import pytest
 import torch
 
 from dither import anneal, anneal_cuda, anneal_mps
+
+
+@pytest.mark.parametrize(
+    "platform,layout", [("win32", "bin"), ("win32", "bin/x64"), ("linux", "bin"),
+                       ("win32", None)]
+)
+def test_cuda_loader_registers_runtime_dll_directories(monkeypatch, tmp_path, platform, layout):
+    from torch.utils import cpp_extension
+
+    if layout is not None:
+        (tmp_path / layout).mkdir(parents=True)
+    monkeypatch.setattr(anneal_cuda.sys, "platform", platform)
+    monkeypatch.setattr(cpp_extension, "CUDA_HOME", str(tmp_path) if layout else None)
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path))
+    active = []
+    registered = []
+
+    @contextmanager
+    def add_dll_directory(directory):
+        active.append(directory)
+        registered.append(directory)
+        try:
+            yield
+        finally:
+            active.remove(directory)
+
+    monkeypatch.setattr(anneal_cuda.os, "add_dll_directory", add_dll_directory, raising=False)
+    expected = (
+        [str(tmp_path / "bin"), *([str(tmp_path / "bin" / "x64")] if layout == "bin/x64" else [])]
+        if platform == "win32" and layout else []
+    )
+    module = ModuleType("test_cuda_extension")
+
+    def load(cuda_home):
+        assert cuda_home == (str(tmp_path) if layout else None)
+        assert active == expected
+        return module
+
+    monkeypatch.setattr(anneal_cuda, "_load_extension", load)
+    assert anneal_cuda.load_extension.__wrapped__() is module
+    assert registered == expected
+    assert active == []
+
+
+@pytest.mark.parametrize("explicit_override", [False, True])
+def test_windows_cuda_toolkit_matches_pytorch(monkeypatch, tmp_path, explicit_override):
+    from torch.utils import cpp_extension
+
+    toolkit = tmp_path / "NVIDIA GPU Computing Toolkit" / "CUDA" / "v13.0"
+    (toolkit / "bin").mkdir(parents=True)
+    (toolkit / "bin" / "nvcc.exe").touch()
+    old_toolkit = str(tmp_path / "v12.5")
+    monkeypatch.setattr(anneal_cuda.sys, "platform", "win32")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(cpp_extension, "CUDA_HOME", old_toolkit)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.delenv("CUDA_PATH_V13_0", raising=False)
+    monkeypatch.delenv("CUDA_HOME", raising=False)
+    if explicit_override:
+        monkeypatch.setenv("CUDA_HOME", old_toolkit)
+    monkeypatch.setattr(
+        anneal_cuda.os, "add_dll_directory", lambda directory: nullcontext(),
+        raising=False,
+    )
+    expected = old_toolkit if explicit_override else str(toolkit)
+    module = ModuleType("test_cuda_extension")
+
+    def load(cuda_home):
+        assert cuda_home == expected
+        assert cpp_extension.CUDA_HOME == expected
+        return module
+
+    monkeypatch.setattr(anneal_cuda, "_load_extension", load)
+    assert anneal_cuda.load_extension.__wrapped__() is module
+    assert cpp_extension.CUDA_HOME == old_toolkit
 
 
 @pytest.fixture(scope="module")
