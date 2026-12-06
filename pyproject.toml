@@ -32,3 +32,13 @@ packages = ["src/dither"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu130", marker = "platform_system == 'Linux' or platform_system == 'Windows'" }
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
