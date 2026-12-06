@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -2454,7 +2455,21 @@ def run_interactive(
     GPU queue fed and avoids the per-frame host synchronizations that made the
     single-threaded loop wait on the device.
     """
-    import pygame
+    try:
+        import pygame
+    except ImportError as error:
+        print(
+            f"Warning: pygame could not be imported ({error}); running in batch mode",
+            file=sys.stderr,
+        )
+        run_batch(
+            annealer,
+            out_path,
+            state_path,
+            autosave_seconds=autosave_seconds,
+            source_meta=source_meta,
+        )
+        return
 
     pygame.init()
     image_h, image_w = source_preview.shape[:2]
@@ -2714,7 +2729,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--batch",
         action="store_true",
-        help="run headless with no preview window; --sweeps 0 still runs until interrupted",
+        help="run headless with no preview window (automatic if pygame cannot be imported); "
+        "--sweeps 0 still runs until interrupted",
     )
     parser.add_argument(
         "--device",
