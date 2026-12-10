@@ -67,8 +67,6 @@ The same crop from the Sam photo, shown before and after each method.
 | Gamut remap only (no dithering) | ![Sam crop with colours mapped to the panel](./docs/Sam.nop.png) |
 | Floyd–Steinberg | ![Sam crop with Floyd–Steinberg dithering](./docs/Sam.floyd-steinberg.png) |
 | Edge-aware Floyd–Steinberg | ![Sam crop with edge-gated Floyd–Steinberg dithering](./docs/Sam.edge-floyd-steinberg.png) |
-| Dizzy | ![Sam crop with Dizzy dithering](./docs/Sam.dizzy.png) |
-| Edge-aware Dizzy | ![Sam crop with edge-gated Dizzy dithering](./docs/Sam.edge-dizzy.png) |
 | Bayer dither | ![Sam crop with Bayer coverage dithering](./docs/Sam.coverage-ordered.png) |
 | Dizzy dither | ![Sam crop with Dizzy coverage dithering](./docs/Sam.coverage-dizzy.png) |
 | Halftone | ![Sam crop with halftoning](./docs/Sam.halftone.png) |
